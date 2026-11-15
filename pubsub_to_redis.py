@@ -1,66 +1,80 @@
-from google.cloud import pubsub_v1
-import redis
 import json
-import glob
+import logging
 import os
+from concurrent.futures import CancelledError
+from typing import Any
 
-# Load credentials
-files = glob.glob("*.json")
-if files:
-    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = files[0]
-else:
-    # Try looking in the current script's directory
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    files = glob.glob(os.path.join(script_dir, "*.json"))
-    if files:
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = files[0]
-    else:
-        raise FileNotFoundError("No .json credentials file found")
+import redis
+from google.cloud import pubsub_v1
 
-# Extract project_id from credentials file
-with open(files[0]) as f:
-    creds = json.load(f)
-    project_id = creds.get("project_id", "focus-strand-485601-f8")
-subscription_id = "smartMeter-sub"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Redis config
-REDIS_HOST = "34.124.127.25"
-REDIS_PORT = 6379
-REDIS_PASSWORD = "sofe4630u"
 
-r = redis.Redis(
-    host=REDIS_HOST,
-    port=REDIS_PORT,
-    password=REDIS_PASSWORD,
-    decode_responses=True
-)
+def build_redis_client() -> redis.Redis:
+    host = os.environ.get("REDIS_HOST")
+    if not host:
+        raise ValueError("REDIS_HOST must be set.")
 
-subscriber = pubsub_v1.SubscriberClient()
-subscription_path = subscriber.subscription_path(
-    project_id, subscription_id
-)
+    return redis.Redis(
+        host=host,
+        port=int(os.environ.get("REDIS_PORT", "6379")),
+        password=os.environ.get("REDIS_PASSWORD") or None,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+        ssl=os.environ.get("REDIS_SSL", "false").lower() in {"1", "true", "yes"},
+    )
 
-print("Listening and storing messages in Redis...\n")
 
-def callback(message):
+def store_message(
+    message: pubsub_v1.subscriber.message.Message,
+    client: redis.Redis,
+) -> None:
     try:
-        record = json.loads(message.data.decode("utf-8"))
+        record: Any = json.loads(message.data.decode("utf-8"))
+        if not isinstance(record, dict) or record.get("time") is None:
+            raise ValueError("Message must be a JSON object with a time field.")
 
-        # Use time as unique key
         key = f"sensor:{record['time']}"
-
-        r.set(key, json.dumps(record))
-
-        print(f"Stored in Redis → {key}")
-
-        message.ack()
-
-    except Exception as e:
-        print("Error:", e)
+        client.set(key, json.dumps(record))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, redis.RedisError):
+        logger.exception("Could not store Pub/Sub message.")
         message.nack()
+        return
 
-subscriber.subscribe(subscription_path, callback=callback)
+    message.ack()
+    logger.info("Stored sensor record %s", key)
 
-import time
-while True:
-    time.sleep(60)
+
+def main() -> None:
+    project_id = os.environ.get("GCP_PROJECT_ID")
+    subscription_id = os.environ.get("PUBSUB_SUBSCRIPTION_ID")
+    if not project_id or not subscription_id:
+        raise ValueError("GCP_PROJECT_ID and PUBSUB_SUBSCRIPTION_ID must be set.")
+
+    redis_client = build_redis_client()
+    redis_client.ping()
+    subscriber = pubsub_v1.SubscriberClient()
+    subscription_path = subscriber.subscription_path(project_id, subscription_id)
+
+    logger.info("Listening for messages on %s", subscription_path)
+    with subscriber:
+        streaming_pull = subscriber.subscribe(
+            subscription_path,
+            callback=lambda message: store_message(message, redis_client),
+        )
+        try:
+            streaming_pull.result()
+        except KeyboardInterrupt:
+            streaming_pull.cancel()
+            try:
+                streaming_pull.result()
+            except CancelledError:
+                logger.info("Subscriber stopped.")
+        finally:
+            redis_client.close()
+
+
+if __name__ == "__main__":
+    main()

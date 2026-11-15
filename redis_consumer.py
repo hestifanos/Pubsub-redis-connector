@@ -1,24 +1,29 @@
-import redis
 import json
+import logging
 
-REDIS_HOST = "34.130.163.79"
-REDIS_PORT = 6379
-REDIS_PASSWORD = "sofe4630u"
+from pubsub_to_redis import build_redis_client
 
-r = redis.Redis(
-    host=REDIS_HOST,
-    port=REDIS_PORT,
-    password=REDIS_PASSWORD,
-    decode_responses=True
-)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-print("Reading stored sensor data...\n")
 
-for key in r.scan_iter("sensor:*"):
-    value = r.get(key)
-    record = json.loads(value)
+def main() -> None:
+    client = build_redis_client()
+    try:
+        client.ping()
+        for key in client.scan_iter("sensor:*"):
+            value = client.get(key)
+            if value is None:
+                continue
+            try:
+                record = json.loads(value)
+            except json.JSONDecodeError:
+                logger.warning("Skipping invalid JSON stored at %s", key)
+                continue
+            logger.info("Record from Redis %s: %s", key, record)
+    finally:
+        client.close()
 
-    print("Record from Redis:")
-    for k, v in record.items():
-        print(f"  {k}: {v}")
-    print("-" * 40)
+
+if __name__ == "__main__":
+    main()

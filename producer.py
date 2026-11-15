@@ -1,53 +1,64 @@
-from google.cloud import pubsub_v1
 import csv
 import json
-import glob
+import logging
 import os
 import time
+from pathlib import Path
 
-# Load service account
-files = glob.glob("*.json")
-if not files:
-    # Try looking in the current script's directory
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    files = glob.glob(os.path.join(script_dir, "*.json"))
-if not files:
-    raise FileNotFoundError("Service account JSON key not found.")
-os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = files[0]
+from google.cloud import pubsub_v1
 
-project_id = "focus-strand-485601-f8"
-topic_name = "smartMeter-sub"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-publisher = pubsub_v1.PublisherClient()
-topic_path = publisher.topic_path(project_id, topic_name)
 
-print(f"Publishing messages to {topic_path}\n")
+def parse_optional_float(value: str | None) -> float | None:
+    if value is None or not value.strip():
+        return None
+    return float(value)
 
-# Get the script's directory
-script_dir = os.path.dirname(os.path.abspath(__file__))
-csv_path = os.path.join(script_dir, "Labels.csv")
 
-with open(csv_path, newline='', encoding="utf-8") as csvfile:
-    reader = csv.DictReader(csvfile)
+def main() -> None:
+    project_id = os.environ.get("GCP_PROJECT_ID")
+    topic_id = os.environ.get("PUBSUB_TOPIC_ID", "processed")
+    csv_path = Path(os.environ.get("PUBSUB_CSV_PATH", "Labels.csv"))
+    if not project_id or not topic_id:
+        raise ValueError("GCP_PROJECT_ID and PUBSUB_TOPIC_ID must be set.")
 
-    for row in reader:
-        try:
-            # Normalize column names
-            record = {
-                "time": float(row["time"]) if row["time"] else None,
-                "profile_name": row["profileName"],
-                "temperature": float(row["temperature"]) if row["temperature"] else None,
-                "humidity": float(row["humidity"]) if row["humidity"] else None,
-                "pressure": float(row["pressure"]) if row["pressure"] else None,
-            }
+    publisher = pubsub_v1.PublisherClient()
+    topic_path = publisher.topic_path(project_id, topic_id)
+    failures = 0
 
-            message_data = json.dumps(record).encode("utf-8")
+    with csv_path.open(newline="", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        required_columns = {"time", "profileName", "temperature", "humidity", "pressure"}
+        missing_columns = required_columns.difference(reader.fieldnames or [])
+        if missing_columns:
+            raise ValueError(
+                f"CSV is missing required columns: {', '.join(sorted(missing_columns))}"
+            )
 
-            future = publisher.publish(topic_path, message_data)
-            future.result()
+        for line_number, row in enumerate(reader, start=2):
+            try:
+                record = {
+                    "time": parse_optional_float(row.get("time")),
+                    "profile_name": row.get("profileName"),
+                    "temperature": parse_optional_float(row.get("temperature")),
+                    "humidity": parse_optional_float(row.get("humidity")),
+                    "pressure": parse_optional_float(row.get("pressure")),
+                }
+                data = json.dumps(record, allow_nan=False).encode("utf-8")
+                publisher.publish(topic_path, data).result()
+            except (TypeError, ValueError, TimeoutError) as error:
+                failures += 1
+                logger.error("Could not publish CSV line %d: %s", line_number, error)
+                continue
 
-            print("Published:", record)
+            logger.info("Published CSV line %d", line_number)
             time.sleep(0.2)
 
-        except Exception as e:
-            print("Failed to publish record:", e)
+    if failures:
+        raise RuntimeError(f"Failed to publish {failures} CSV record(s).")
+
+
+if __name__ == "__main__":
+    main()
