@@ -26,4 +26,4 @@ Configure Google Cloud Application Default Credentials using a service account w
 - `producer.py`, `consumer.py`: Pub/Sub producer/consumer examples.
 - `Labels.csv`: sample input data.
 
-Cloud resources must exist before running the consumers. This repository is a learning example; verify authentication, network access, and message schema in a non-production project first.
+
